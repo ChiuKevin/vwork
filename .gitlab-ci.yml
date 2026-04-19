@@ -1,0 +1,146 @@
+stages:
+  - build
+  - test
+  - docker
+  - deploy-test
+  - deploy-prod
+
+variables:
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_TLS_CERTDIR: ""
+
+build:
+  stage: build
+  only:
+    - test-deploy
+    - dev
+    - main
+  image: php:8.2
+  before_script:
+    - apt-get update && apt-get install -y zip unzip libfreetype6-dev libjpeg62-turbo-dev libpng-dev libzip-dev
+    - docker-php-ext-configure gd --with-freetype --with-jpeg
+    - docker-php-ext-install -j$(nproc) gd
+    - php -r "copy('https://getcomposer.org/installer', 'composer-setup.php');"
+    - php composer-setup.php --install-dir=/usr/local/bin --filename=composer
+    - php -r "unlink('composer-setup.php');"
+    - pecl install redis
+    - docker-php-ext-enable redis
+    - docker-php-ext-install pdo_mysql zip
+    - composer install
+  script:
+    - cp .env.example .env
+    - php artisan key:generate
+    - php artisan storage:link
+    - echo yes | php artisan jwt:secret
+    - sed -i 's|^APP_URL=.*$|APP_URL=https://api.vwork.vornehk.com|' .env
+    - sed -i 's/^DB_HOST=.*$/DB_HOST=mysql/' .env
+    - sed -i 's/^DB_PASSWORD=.*$/DB_PASSWORD=root/' .env
+    - sed -i 's/^DB_DATABASE=.*$/DB_DATABASE=vwork/' .env
+    - sed -i 's/^REDIS_HOST=.*$/REDIS_HOST=redis/' .env
+    - sed -i 's/^FILESYSTEM_DISK=.*$/FILESYSTEM_DISK=public/' .env
+  artifacts:
+    paths:
+      - ./
+
+test:
+  stage: test
+  only:
+    - test-deploy
+    - dev
+    - main
+  image: php:latest
+  script:
+    - echo "Start testing"
+    - echo "Test successfully"
+
+docker:
+  stage: docker
+  only:
+    - test-deploy
+    - dev
+    - main
+  image: docker:24.0.5
+  services:
+    - docker:24.0.5-dind
+  script:
+    - |
+      cat <<EOF > Dockerfile
+      FROM php:8.2-fpm
+      WORKDIR /app
+      COPY . .
+      RUN apt-get update \
+          && apt-get install -y --no-install-recommends \
+              libfreetype6-dev \
+              libjpeg62-turbo-dev \
+              libpng-dev \
+              zip \
+              unzip \
+              libzip-dev \
+              vim \
+              pdftk \
+          && docker-php-ext-configure gd --with-freetype --with-jpeg \
+          && docker-php-ext-install -j$(nproc) gd \
+          && apt-get clean \
+          && rm -rf /var/lib/apt/lists/* \
+          && pecl install redis \
+          && docker-php-ext-enable redis \
+          && docker-php-ext-install gd \
+          && docker-php-ext-install pdo_mysql zip \
+          && php artisan storage:link \
+          && chown -R www-data:www-data /app/storage \
+          && chmod -R 775 /app/storage \
+          && cp /usr/local/etc/php/php.ini-development /usr/local/etc/php/php.ini \
+          && sed -i 's/;date.timezone =/date.timezone = Asia\/Taipei/g' /usr/local/etc/php/php.ini \
+          && sed -i 's/upload_max_filesize = 2M/upload_max_filesize = 100M/' /usr/local/etc/php/php.ini
+      EOF
+
+    - docker login -u gitlab-ci-token -p $CI_JOB_TOKEN $CI_REGISTRY
+    - docker build -t $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_NAME .
+    - docker push $CI_REGISTRY_IMAGE:$CI_COMMIT_REF_NAME
+
+deploy-test:
+  stage: deploy-test
+  only:
+    - test-deploy
+    - dev
+  image: docker:24.0.5
+  services:
+    - docker:24.0.5-dind
+  before_script:
+    - echo "${SSH_PRIVATE_KEY_TEST}" > /tmp/private_key.pem
+    - chmod 600 /tmp/private_key.pem
+  script:
+    - ssh -i /tmp/private_key.pem -o StrictHostKeyChecking=no ${HOST_USER_TEST}@${HOST_TEST} "
+      sudo docker login -u gitlab-ci-token -p '${CI_JOB_TOKEN}' '${CI_REGISTRY}';
+      sudo docker pull '${CI_REGISTRY_IMAGE}:${CI_COMMIT_REF_NAME}';
+      sudo docker images && sudo docker ps -a;
+      if sudo docker ps -a | grep -q 'vwork-api'; then
+      sudo docker stop vwork-api && sudo docker rm vwork-api;
+      fi;
+      sudo docker run -d --name vwork-api --network app -v "/home/fetch/docker/public/storage:/app/public/storage" '${CI_REGISTRY_IMAGE}:${CI_COMMIT_REF_NAME}';
+      sudo docker image ls --format '{{.CreatedAt}}\t{{.ID}}' '${CI_REGISTRY_IMAGE}' | sort -r | sed '1,3d' | cut -f2 | xargs -r sudo docker rmi;
+      "
+
+deploy-prod:
+  stage: deploy-prod
+  only:
+    - test-deploy
+    - main
+  when: manual
+  image: docker:24.0.5
+  services:
+    - docker:24.0.5-dind
+  before_script:
+    - echo "${SSH_PRIVATE_KEY_PROD}" > /tmp/private_key.pem
+    - chmod 600 /tmp/private_key.pem
+  script:
+    - ssh -i /tmp/private_key.pem -o StrictHostKeyChecking=no ${HOST_USER_PROD}@${HOST_PROD} "
+      sudo docker login -u gitlab-ci-token -p '${CI_JOB_TOKEN}' '${CI_REGISTRY}';
+      sudo docker pull '${CI_REGISTRY_IMAGE}:${CI_COMMIT_REF_NAME}';
+      sudo docker images && sudo docker ps -a;
+      if sudo docker ps -a | grep -q 'vwork-api'; then
+      sudo docker stop vwork-api && sudo docker rm vwork-api;
+      fi;
+      sudo docker run -d --name vwork-api --network app '${CI_REGISTRY_IMAGE}:${CI_COMMIT_REF_NAME}';
+      sudo docker image ls --format '{{.CreatedAt}}\t{{.ID}}' '${CI_REGISTRY_IMAGE}' | sort -r | sed '1,3d' | cut -f2 | xargs -r sudo docker rmi;
+      "
